@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pixel theater sample: The Shortcut</title>
+<style>
+  html, body { margin: 0; background: #000; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { max-width: 100vw; max-height: 100vh; display: block; image-rendering: pixelated; }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+// Pixel theater starter. Original code and art. Frame = f(t). Seeded randomness only.
+// Everything is drawn on a low-res logical canvas (320x180 or 180x320) with integer pixels,
+// then enlarged 6x with nearest-neighbour (imageSmoothingEnabled = false).
+// Story: a courier walks to a fork, a game choice box asks A or B, the shortcut costs a heart,
+// and a typewriter reflection ends the piece.
+(function () {
+  const Q = new URLSearchParams(location.search);
+  const PORTRAIT = Q.get('aspect') === '9:16';
+  const CAPTURE = Q.get('capture') === '1';
+  const LW = PORTRAIT ? 180 : 320, LH = PORTRAIT ? 320 : 180, SCALE = 6;
+  const W = LW * SCALE, H = LH * SCALE;
+  const FPS = 30, DURATION = 16;
+
+  const stage = document.getElementById('stage');
+  stage.width = W; stage.height = H;
+  const out = stage.getContext('2d');
+  out.imageSmoothingEnabled = false;
+
+  // ---------- 16-colour palette (index -> hex). Use only these. ----------
+  const PAL = [
+    '#0b0e1a', // 0 night ink (outlines, text shadow)
+    '#1b2236', // 1 deep navy
+    '#2e3a59', // 2 slate blue
+    '#4a5f86', // 3 dusk blue
+    '#7d8fb3', // 4 haze
+    '#c7cbd2', // 5 far-limb grey
+    '#f4f1e8', // 6 bone white (actor)
+    '#fbeecb', // 7 cream (type)
+    '#6cc3b9', // 8 teal (emphasis, UI)
+    '#3d7a5a', // 9 moss
+    '#8bbf5a', // 10 leaf
+    '#e2a54a', // 11 amber (cap, lamp)
+    '#c8553d', // 12 brick red (hearts, danger)
+    '#7a3b4f', // 13 plum (dusk, mud)
+    '#5b4636', // 14 dark wood
+    '#9a7653', // 15 light wood / path
+  ];
+
+  // ---------- helpers ----------
+  function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+  const lerp = (a, b, k) => a + (b - a) * k;
+  const seg = (t, a, b) => clamp((t - a) / (b - a));
+  const ease = k => k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+  const mk = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+
+  const buf = mk(LW, LH), B = buf.getContext('2d');           // full logical frame
+  const sub = mk(LW / 2, LH / 2), S = sub.getContext('2d');   // half-size world for 2x close-ups
+  let g = B;                                                   // current target
+  const px = (x, y, c) => { g.fillStyle = PAL[c]; g.fillRect(Math.round(x), Math.round(y), 1, 1); };
+  const rect = (x, y, w, h, c) => { g.fillStyle = PAL[c]; g.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h)); };
+  function bline(x0, y0, x1, y1, c) {               // Bresenham, integer pixels
+    x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
+    const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+    let e = dx + dy;
+    for (;;) { px(x0, y0, c); if (x0 === x1 && y0 === y1) break; const e2 = 2 * e; if (e2 >= dy) { e += dy; x0 += sx; } if (e2 <= dx) { e += dx; y0 += sy; } }
+  }
+  function disc(cx, cy, r, c) { cx = Math.round(cx); cy = Math.round(cy); for (let y = -r; y <= r; y++) for (let x = -r; x <= r; x++) if (x * x + y * y <= r * r + r * 0.6) px(cx + x, cy + y, c); }
+  const BAYER = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+  function dither(x0, y0, w, h, cA, cB, k) {        // ordered dither between two palette colours
+    for (let y = y0; y < y0 + h; y++) for (let x = x0; x < x0 + w; x++) px(x, y, (BAYER[y & 3][x & 3] / 16) < k ? cB : cA);
+  }
+
+  // ---------- 5x7 bitmap font (original glyph set, variable width) ----------
+  const RAW = {
+    A: '01110 10001 10001 11111 10001 10001 10001', B: '11110 10001 10001 11110 10001 10001 11110',
+    C: '01110 10001 10000 10000 10000 10001 01110', D: '11110 10001 10001 10001 10001 10001 11110',
+    E: '11111 10000 10000 11110 10000 10000 11111', F: '11111 10000 10000 11110 10000 10000 10000',
+    G: '01110 10001 10000 10111 10001 10001 01111', H: '10001 10001 10001 11111 10001 10001 10001',
+    I: '111 010 010 010 010 010 111', J: '00111 00010 00010 00010 00010 10010 01100',
+    K: '10001 10010 10100 11000 10100 10010 10001', L: '10000 10000 10000 10000 10000 10000 11111',
+    M: '10001 11011 10101 10101 10001 10001 10001', N: '10001 10001 11001 10101 10011 10001 10001',
+    O: '01110 10001 10001 10001 10001 10001 01110', P: '11110 10001 10001 11110 10000 10000 10000',
+    Q: '01110 10001 10001 10001 10101 10010 01101', R: '11110 10001 10001 11110 10100 10010 10001',
+    S: '01111 10000 10000 01110 00001 00001 11110', T: '11111 00100 00100 00100 00100 00100 00100',
+    U: '10001 10001 10001 10001 10001 10001 01110', V: '10001 10001 10001 10001 10001 01010 00100',
+    W: '10001 10001 10001 10101 10101 10101 01010', X: '10001 10001 01010 00100 01010 10001 10001',
+    Y: '10001 10001 01010 00100 00100 00100 00100', Z: '11111 00001 00010 00100 01000 10000 11111',
+    0: '01110 10001 10011 10101 11001 10001 01110', 1: '010 110 010 010 010 010 111',
+    2: '01110 10001 00001 00010 00100 01000 11111', 3: '11111 00010 00100 00010 00001 10001 01110',
+    4: '00010 00110 01010 10010 11111 00010 00010', 5: '11111 10000 11110 00001 00001 10001 01110',
+    6: '00110 01000 10000 11110 10001 10001 01110', 7: '11111 00001 00010 00100 01000 01000 01000',
+    8: '01110 10001 10001 01110 10001 10001 01110', 9: '01110 10001 10001 01111 00001 00010 01100',
+    '.': '0 0 0 0 0 1 1', ',': '00 00 00 00 01 01 10', '!': '1 1 1 1 1 0 1', '?': '01110 10001 00001 00010 00100 00000 00100',
+    "'": '1 1 0 0 0 0 0', ':': '0 1 1 0 1 1 0', '-': '000 000 000 111 000 000 000', '/': '001 001 010 010 010 100 100',
+    ' ': '000 000 000 000 000 000 000',
+  };
+  const FONT = {};
+  for (const k in RAW) FONT[k] = RAW[k].split(' ').map(r => r.split('').map(Number));
+  function textWidth(s, sc = 1) { let w = 0; for (const ch of s) { const gl = FONT[ch]; if (!gl) throw new Error('Missing glyph: ' + JSON.stringify(ch)); w += (gl[0].length + 1) * sc; } return Math.max(0, w - sc); }
+  function text(s, x, y, c, sc = 1, shadow = true, count = Infinity) {
+    let cx = Math.round(x), n = 0;
+    for (const ch of s) {
+      const gl = FONT[ch]; if (!gl) throw new Error('Missing glyph: ' + JSON.stringify(ch));
+      if (n >= count) break;
+      for (let r = 0; r < 7; r++) for (let q = 0; q < gl[r].length; q++) if (gl[r][q]) {
+        if (shadow) rect(cx + q * sc + sc, y + r * sc + sc, sc, sc, 0);
+        rect(cx + q * sc, y + r * sc, sc, sc, c);
+      }
+      cx += (gl[0].length + 1) * sc; if (ch !== ' ') n++; else n += 0;
+    }
+  }
+
+  // ---------- actor: thin-line body, fixed bone lengths, two-bone IK ----------
+  const BONE = { torso: 12, neck: 8, thigh: 9, shin: 9, upper: 7, lower: 7, head: 4 };
+  function knee(h, f, a, b, bendDir) {
+    const dx = f[0] - h[0], dy = f[1] - h[1]; let d = Math.hypot(dx, dy); d = Math.min(d, a + b - 0.01);
+    const ang = Math.atan2(dy, dx), cos = clamp((a * a + d * d - b * b) / (2 * a * d), -1, 1);
+    const k = ang - bendDir * Math.acos(cos);
+    return [h[0] + Math.cos(k) * a, h[1] + Math.sin(k) * a];
+  }
+  // pose: {x (hip), ground, face (+1 right), lean (rad, + forward), feet:[[x,y],[x,y]] world, arms:[[ang1,ang2],..], look (-1..1 head tilt), sink}
+  function actor(p) {
+    const f = p.face, hip = [p.x, p.ground - 17];
+    const lean = p.lean || 0;
+    const neck = [hip[0] + Math.sin(lean) * BONE.torso * f, hip[1] - Math.cos(lean) * BONE.torso];
+    const sh = [lerp(hip[0], neck[0], 0.85), lerp(hip[1], neck[1], 0.85)];
+    const hd = [neck[0] + Math.sin(lean) * 4 * f + (p.look || 0) * f, neck[1] - 4];
+    const legs = p.feet.map(ft => ({ ft, kn: knee(hip, ft, BONE.thigh, BONE.shin, -f) }));
+    const arms = p.arms.map(([a1, a2]) => {
+      const e = [sh[0] + Math.sin(a1) * BONE.upper * f, sh[1] + Math.cos(a1) * BONE.upper];
+      const h = [e[0] + Math.sin(a1 + a2) * BONE.lower * f, e[1] + Math.cos(a1 + a2) * BONE.lower];
+      return { e, h };
+    });
+    // far limbs (index 1) in grey, then body, then near limbs in white with right-offset shadow
+    const far = (L, isLeg) => { bline(isLeg ? hip[0] : sh[0], isLeg ? hip[1] : sh[1], L.kn ? L.kn[0] : L.e[0], L.kn ? L.kn[1] : L.e[1], 5); bline(L.kn ? L.kn[0] : L.e[0], L.kn ? L.kn[1] : L.e[1], L.ft ? L.ft[0] : L.h[0], L.ft ? L.ft[1] : L.h[1], 5); };
+    far(legs[1], true); far(arms[1], false);
+    // satchel on far hip (behind torso) with strap to near shoulder
+    rect(hip[0] - 3 * f - (f < 0 ? 4 : 0), hip[1] - 4, 5, 4, 14); px(hip[0] - 3 * f - (f < 0 ? 4 : 0) + 2, hip[1] - 3, 11);
+    bline(hip[0] - 2 * f, hip[1] - 4, neck[0] + 1 * f, neck[1] + 2, 14);
+    const near = (a, b, c) => { bline(a[0] + 1, a[1], b[0] + 1, b[1], 0); bline(a[0], a[1], b[0], b[1], 6); };
+    near(hip, neck);
+    near(hip, legs[0].kn); near(legs[0].kn, legs[0].ft);
+    near(sh, arms[0].e); near(arms[0].e, arms[0].h);
+    // head: outline ring + white fill, eyes, courier cap
+    disc(hd[0], hd[1], BONE.head + 1, 0); disc(hd[0], hd[1], BONE.head, 6);
+    const ex = Math.round(hd[0] + 2 * f), ey = Math.round(hd[1] - 0);
+    if (!p.blink) { px(ex, ey, 0); px(ex - 2 * f, ey, 0); } else { px(ex, ey, 5); px(ex - 2 * f, ey, 5); }
+    if (p.mouth) px(Math.round(hd[0] + 1 * f), ey + 2, 0);
+    rect(Math.round(hd[0]) - 4, Math.round(hd[1]) - 5, 9, 2, 11);           // cap crown
+    rect(Math.round(hd[0]) + (f > 0 ? 3 : -6), Math.round(hd[1]) - 3, 4, 1, 11); // brim facing forward
+    return { head: hd, hand: arms[0].h, hip };
+  }
+  // procedural walk: planted feet in world space, alternating swing, constant root speed
+  function walk(x0, x1, t0, t1, t, ground, face = 1, cycle = 0.56) {
+    const k = clamp((t - t0) / (t1 - t0)); const x = lerp(x0, x1, k);
+    const moving = t > t0 && t < t1;
+    const strideRoot = Math.abs(x1 - x0) / ((t1 - t0) / cycle);   // root travel per full cycle
+    const ph = ((t - t0) / cycle) % 1;
+    const feet = [0, 0.5].map(o => {
+      if (!moving) return [x + (o ? -2 : 2) * face, ground];
+      const p = (ph + o) % 1;
+      if (p < 0.5) return [x + face * lerp(strideRoot / 4, -strideRoot / 4, p / 0.5), ground];   // stance: planted
+      const s = (p - 0.5) / 0.5;
+      return [x + face * lerp(-strideRoot / 4, strideRoot / 4, s), ground - Math.sin(s * Math.PI) * 2.2];  // swing
+    });
+    const sw = moving ? Math.sin(ph * Math.PI * 2) : 0;
+    return { x, feet, arms: [[0.15 + sw * 0.45, -0.25], [0.15 - sw * 0.45, -0.25]], moving, ph, steps: Math.floor((t - t0) / cycle * 2) };
+  }
+
+  // ---------- scenery ----------
+  const RNG = mulberry32(42);
+  const STARS = Array.from({ length: 40 }, () => [RNG(), RNG()]);
+  const TUFTS = Array.from({ length: 30 }, () => [RNG(), RNG()]);
+  let TW = LW, TH = LH;                                         // current target size
+  function target(ctx, w, h) { g = ctx; TW = w; TH = h; }
+  // flat colour bands joined by short ordered-dither ramps (no full-band checkerboards)
+  function bands(y0, y1, cols) {
+    const n = cols.length, hBand = (y1 - y0) / n;
+    cols.forEach((c, i) => {
+      const a = Math.round(y0 + i * hBand), b = Math.round(y0 + (i + 1) * hBand);
+      rect(0, a, TW, b - a, c);
+      if (i < n - 1) for (let r = 0; r < 4; r++) dither(0, b - 4 + r, TW, 1, c, cols[i + 1], (r + 1) / 5);
+    });
+  }
+  function sky(G, dusk) {
+    bands(0, G - 8, dusk > 0.5 ? [1, 2, 13, 11] : [3, 4, 7]);
+    if (dusk > 0.5) STARS.forEach(([sx, sy], i) => { if ((i % 5) / 5 < dusk) px(sx * TW, sy * (G - 8) * 0.45, 7); });
+  }
+  function hills(G, off) {
+    for (let x = 0; x < TW; x++) {
+      const h1 = 18 + Math.round(Math.sin((x + off * 0.3) * 0.045) * 6 + Math.sin((x + off * 0.3) * 0.11) * 3);
+      for (let y = G - h1 - 10; y < G; y++) px(x, y, 3);
+      const h2 = 8 + Math.round(Math.sin((x + off * 0.6) * 0.07 + 1) * 4);
+      for (let y = G - h2; y < G; y++) px(x, y, 9);
+    }
+  }
+  function cloud(x, y) { rect(x, y, 22, 4, 7); rect(x + 4, y - 3, 12, 3, 7); rect(x + 2, y + 4, 18, 1, 5); }
+
+  // ---------- UI: hearts, choice box ----------
+  const HEART = ['0110110', '1111111', '1111111', '0111110', '0011100', '0001000'];
+  function hearts(n, flash) {
+    const x0 = PORTRAIT ? 10 : 10, y0 = PORTRAIT ? 18 : 8;
+    text('HP', x0, y0, 7, 1);
+    for (let i = 0; i < 3; i++) {
+      const on = i < n || (i === n && flash);
+      HEART.forEach((r, yy) => r.split('').forEach((b, xx) => { if (b === '1') px(x0 + 14 + i * 10 + xx, y0 + yy, on ? 12 : 2); }));
+    }
+  }
+  function choiceBox(t, sel, confirm) {
+    const bx = PORTRAIT ? 8 : 40, bw = LW - 2 * bx, bh = 46;
+    const by = PORTRAIT ? 226 : LH - bh - 6;
+    const open = ease(seg(t, 4.9, 5.2));
+    const hh = Math.max(2, Math.round(bh * open));
+    const yy = by + (bh - hh) / 2;
+    rect(bx - 1, yy - 1, bw + 2, hh + 2, 0); rect(bx, yy, bw, hh, 1); rect(bx + 1, yy + 1, bw - 2, 1, 2);
+    if (open < 1) return;
+    // border
+    rect(bx + 2, by + 2, bw - 4, 1, 7); rect(bx + 2, by + bh - 3, bw - 4, 1, 7); rect(bx + 2, by + 2, 1, bh - 4, 7); rect(bx + bw - 3, by + 2, 1, bh - 4, 7);
+    const q = 'WHICH WAY?';
+    const n = Math.floor(seg(t, 5.25, 5.85) * q.length + 1e-6);
+    text(q, bx + 8, by + 7, 7, 1, true, n);
+    if (t > 5.95) {
+      const opts = ['A  LONG ROAD', 'B  SHORTCUT'];
+      opts.forEach((o, i) => {
+        const y = by + 20 + i * 11, hot = i === sel;
+        const c = hot ? (confirm && Math.floor(t * 12) % 2 ? 7 : 8) : 4;
+        text(o, bx + 18, y, c, 1, true);
+        if (hot) { for (let k = 0; k < 4; k++) bline(bx + 9 + k, y + k, bx + 9 + k, y + 6 - k, 7); }   // cursor triangle
+      });
+    }
+  }
+
+  // ---------- story timeline ----------
+  const CAPS = PORTRAIT ? [
+    { s: 0.3, e: 2.3, t: 'ONE PARCEL LEFT.' }, { s: 2.3, e: 4.5, t: 'ONE HOUR OF LIGHT.' },
+    { s: 8.8, e: 10.8, t: 'THE SHORTCUT' }, { s: 10.8, e: 12.9, t: 'HAD OTHER PLANS.' },
+  ] : [
+    { s: 0.3, e: 4.5, t: 'ONE PARCEL LEFT. ONE HOUR OF LIGHT.' },
+    { s: 8.8, e: 12.9, t: 'THE SHORTCUT HAD OTHER PLANS.' },
+  ];
+  const REFLECT = ["SHORT ISN'T", 'ALWAYS FAST.'];
+  const TYPE0 = 13.4, TYPE_RATE = 0.09;      // seconds per glyph
+  const EVENTS = [];
+  {
+    // footsteps from the same walk plan the picture uses
+    const addSteps = (t0, t1, cyc) => { for (let k = 1; t0 + k * cyc / 2 < t1; k++) EVENTS.push({ t: +(t0 + k * cyc / 2).toFixed(3), sfx: 'step-dirt-soft', gain: -20 }); };
+    addSteps(0.0, 4.4, 0.56); addSteps(8.6, 10.2, 0.56);
+    EVENTS.push({ t: 4.9, sfx: 'ui-box-open', gain: -14 }, { t: 6.0, sfx: 'ui-cursor-blip', gain: -16 }, { t: 6.9, sfx: 'ui-cursor-blip', gain: -16 },
+      { t: 7.6, sfx: 'ui-confirm-chime', gain: -12 }, { t: 10.2, sfx: 'mud-squelch', gain: -10 }, { t: 10.35, sfx: 'heart-loss-down-arp', gain: -12 },
+      { t: 11.6, sfx: 'mud-pull-pop', gain: -14 }, { t: 13.0, sfx: 'music-drop-to-pad', gain: -18 });
+    let k = 0; REFLECT.join('\n').split('').forEach(ch => { if (ch !== '\n') { if (ch !== ' ') EVENTS.push({ t: +(TYPE0 + k * TYPE_RATE).toFixed(3), sfx: 'type-key-tick', gain: -22 }); k++; } });
+  }
+
+  function captionAt(t) { return CAPS.find(c => t >= c.s && t < c.e); }
+  function capY() { return PORTRAIT ? 300 : 165; }
+  function drawCaption(t) {
+    const c = captionAt(t); if (!c) return;
+    const w = textWidth(c.t);
+    const x = Math.round((LW - w) / 2);
+    rect(x - 4, capY() - 3, w + 9, 13, 0);
+    text(c.t, x, capY(), 7, 1, true);
+  }
+
+  // SHOT A (0-8.6): walk to the fork, choice box. Portrait stages the world at half size and doubles it.
+  function shotFork(t) {
+    const P = PORTRAIT;
+    if (P) target(S, LW / 2, LH / 2); else target(B, LW, LH);
+    const G = P ? 104 : 128;
+    sky(G, 0);
+    cloud((P ? 8 : 40) + t * 2, P ? 30 : 22); cloud((P ? 60 : 210) + t * 1.2, P ? 50 : 36);
+    hills(G, 0);
+    rect(0, G, TW, TH - G, 9);
+    for (const [tx, ty] of TUFTS) { const x = tx * TW | 0, y = G + 2 + (ty * (TH - G - 4) | 0); px(x, y, 10); px(x + 1, y - 1, 10); }
+    const forkX = P ? 52 : 196;
+    // main road up to the fork
+    rect(0, G + 4, forkX + 2, 7, 15); rect(0, G + 11, forkX + 2, 1, 14);
+    // A: the long road keeps going and climbs gently toward the hills
+    for (let x = forkX; x < TW; x++) { const k = (x - forkX) / (TW - forkX), y = G + 4 - Math.round(k * k * 10), w = Math.max(2, Math.round(7 - k * 4)); rect(x, y, 1, w, 15); px(x, y + w, 14); }
+    // B: the shortcut drops into dark brush, narrower and muddy
+    for (let x = forkX; x < TW; x++) { const k = (x - forkX) / (TW - forkX), y = G + 10 + Math.round(k * 16), w = Math.max(2, Math.round(5 - k * 2)); rect(x, y, 1, w, 13); }
+    for (let i = 0; i < 12; i++) { const bx = forkX + 6 + i * 6, by = G + 12 + Math.round(i * 1.4) + (i % 2 ? -5 : 6); disc(bx, by, 3, 9); px(bx, by - 2, 10); if (i % 3 === 0) px(bx + 1, by, 12); }
+    // signpost with A/B boards
+    const sx = forkX - 6;
+    rect(sx, G - 22, 2, 27, 14);
+    rect(sx - 2, G - 24, 15, 9, 15); px(sx + 13, G - 21, 15); text('A', sx + 3, G - 23, 0, 1, false);
+    rect(sx - 2, G - 13, 15, 9, 15); px(sx + 13, G - 10, 15); text('B', sx + 3, G - 12, 0, 1, false);
+    // actor walks in and stops at the sign, then looks up and points during the choice
+    const wk = walk(-10, sx - 12, 0.0, 4.4, t, G + 7);
+    const look = ease(seg(t, 4.5, 4.9));
+    const point = ease(seg(t, 6.0, 6.4)) * (1 - ease(seg(t, 7.8, 8.2)));
+    const arms = wk.moving ? wk.arms : [[lerp(0.15, 2.3, point), lerp(-0.25, -0.2, point)], [0.12, -0.2]];
+    actor({ x: wk.x, ground: G + 7, face: 1, lean: wk.moving ? 0.06 : -0.08 * look, feet: wk.feet, arms, look: look, blink: (t > 3.0 && t < 3.12) || (t > 7.6 && t < 7.72), mouth: t > 7.6 });
+    if (P) { target(B, LW, LH); B.drawImage(sub, 0, 0, LW, LH); }
+    hearts(3, false);
+    if (t > 4.85) choiceBox(t, t < 6.85 ? 0 : 1, t > 7.6);
+  }
+
+  // SHOT B (8.6-13.2): 2x close-up on the shortcut. World drawn at half resolution then doubled.
+  function shotMud(t) {
+    target(S, LW / 2, LH / 2); const SW = LW / 2, SH = LH / 2;
+    const G = PORTRAIT ? 104 : 64;
+    bands(0, G - 6, [2, 3, 4]);
+    for (let x = 0; x < SW; x++) { const h = 8 + Math.round(Math.sin(x * 0.2) * 3 + Math.sin(x * 0.53) * 2); for (let y = G - h; y < G; y++) px(x, y, 9); }
+    rect(0, G, SW, SH - G, 14);
+    // mud puddle the actor will step into
+    const mx = PORTRAIT ? 46 : 84;
+    rect(mx - 9, G, 22, 3, 13); rect(mx - 6, G + 3, 16, 1, 13); px(mx - 3, G + 1, 4); px(mx + 6, G + 1, 4);
+    for (let i = 0; i < 5; i++) { disc(8 + i * 34 % SW, G - 2, 3, 9); px(8 + i * 34 % SW, G - 3, 12); }
+    const lt = t - 8.6;
+    const wk = walk(-4, mx - 2, 0.0, 1.6, lt, G);
+    let feet = wk.feet, lean = wk.moving ? 0.06 : 0, arms = wk.arms;
+    const sink = ease(seg(lt, 1.6, 1.8)) * (1 - ease(seg(lt, 3.0, 3.3)));
+    if (!wk.moving) {
+      feet = [[mx + 1, G + Math.round(2 * sink)], [mx - 5, G]];
+      lean = lerp(0, -0.22, ease(seg(lt, 1.62, 1.9))) * (1 - ease(seg(lt, 3.0, 3.4)));
+      const wipe = ease(seg(lt, 3.5, 3.9)) * (1 - ease(seg(lt, 4.3, 4.6)));
+      arms = [[lerp(0.6 * sink + 0.15, 2.7, wipe), lerp(-0.6, -1.9, wipe)], [0.4 * sink + 0.1, -0.3]];
+    }
+    const a = actor({ x: wk.moving ? wk.x : mx - 2, ground: G, face: 1, lean, feet, arms, look: 0, blink: lt > 1.6 && lt < 1.75, mouth: sink > 0.5 });
+    // splash: deterministic arcs at contact
+    const sp = seg(lt, 1.6, 2.2);
+    if (sp > 0 && sp < 1) for (let i = 0; i < 6; i++) { const ang = -Math.PI / 2 + (i - 2.5) * 0.4, v = 9; px(mx + 1 + Math.cos(ang) * v * sp, G - 1 + Math.sin(ang) * v * sp + 14 * sp * sp, 13); }
+    // sweat drop after the wipe
+    const sd = seg(lt, 4.0, 4.5); if (sd > 0 && sd < 1) { px(a.head[0] - 5, a.head[1] - 2 + sd * 6, 8); px(a.head[0] - 5, a.head[1] - 3 + sd * 6, 7); }
+    // double into the main buffer (integer 2x, nearest)
+    target(B, LW, LH); B.imageSmoothingEnabled = false; B.drawImage(sub, 0, 0, LW, LH);
+    const lost = lt > 1.75;
+    hearts(lost ? 2 : 3, lost && lt < 2.6 && Math.floor(lt * 10) % 2 === 0);
+  }
+
+  // SHOT C (13.2-16): dusk reflection with typewriter lettering
+  function shotEnd(t) {
+    target(B, LW, LH);
+    const G = PORTRAIT ? 230 : 140;
+    sky(G, 1);
+    hills(G, 40);
+    rect(0, G, LW, LH - G, 1);
+    for (let x = 0; x < LW; x += 2) px(x, G, 2);
+    // a rock to sit on, the actor seated looking at the parcel
+    const rx = Math.round(LW / 2 + (PORTRAIT ? -10 : 0));
+    rect(rx - 10, G - 6, 20, 6, 14); rect(rx - 8, G - 8, 16, 2, 15);
+    const lift = ease(seg(t, 14.6, 15.2));
+    const sat = actor({ x: rx - 2, ground: G + 9, face: 1, lean: -0.05, feet: [[rx + 9, G], [rx + 6, G]], arms: [[lerp(0.9, 1.3, lift), lerp(-1.2, -1.5, lift)], [0.9, -1.1]], look: lift, blink: t > 15.3 && t < 15.42 });
+    rect(Math.round(sat.hand[0]) - 2, Math.round(sat.hand[1]) - 4, 5, 4, 15); px(Math.round(sat.hand[0]), Math.round(sat.hand[1]) - 4, 14);   // parcel held in the near hand
+    // parcel in hand
+    
+    // lamp post with a warm light, flicker-free
+    const lx = rx + (PORTRAIT ? 40 : 70); rect(lx, G - 34, 1, 34, 14); rect(lx - 2, G - 37, 5, 3, 11); dither(lx - 6, G - 34, 13, 4, 1, 11, 0.2);
+    hearts(2, false);
+    // typewriter: fixed line origins, one glyph per TYPE_RATE, ticks only on non-space glyphs
+    const sc = 2, lines = REFLECT;
+    const top = PORTRAIT ? 70 : 34;
+    let budget = Math.floor(Math.max(0, t - TYPE0) / TYPE_RATE + 1e-6);
+    const done = t > TYPE0 + REFLECT.join('').length * TYPE_RATE + 0.3;
+    const pulse = done ? 0.71 + 0.29 * Math.cos((t - TYPE0) * Math.PI * 2 / 1.2) : 1;
+    lines.forEach((ln, i) => {
+      const w = textWidth(ln, sc), x = Math.round((LW - w) / 2);
+      const n = Math.min(ln.length, budget); budget -= ln.length;
+      if (n <= 0) return;
+      text(ln, x, top + i * 20, pulse > 0.85 ? 7 : 5, sc, true, ln.slice(0, n).replace(/ /g, '').length);
+    });
+  }
+
+  function renderAt(t) {
+    t = clamp(t, 0, DURATION - 1e-6);
+    B.imageSmoothingEnabled = false;
+    if (t < 8.6) shotFork(t); else if (t < 13.2) shotMud(t); else shotEnd(t);
+    target(B, LW, LH); drawCaption(t);
+    // hard cut accent: a 2-frame iris wipe on the shot change into the close-up
+    out.imageSmoothingEnabled = false;
+    out.drawImage(buf, 0, 0, W, H);
+  }
+
+  function texts(t) {
+    const c = captionAt(t); if (!c) return [];
+    const w = textWidth(c.t) * SCALE; return [{ text: c.t, x: (W - w) / 2, y: capY() * SCALE, w, h: 8 * SCALE }];
+  }
+  // caption width guard (portrait target <= 65% width)
+  CAPS.forEach(c => { const w = textWidth(c.t) + 1; if (w / LW > (PORTRAIT ? 0.65 : 0.92)) console.warn('caption too wide', c.t, w); });
+
+  window.__scene = { duration: DURATION, fps: FPS, width: W, height: H, renderAt, ready: Promise.resolve(true), events: EVENTS, texts, palette: PAL };
+  if (!CAPTURE) {
+    let t0 = null; const loop = ts => { if (t0 === null) t0 = ts; renderAt(((ts - t0) / 1000) % DURATION); requestAnimationFrame(loop); }; requestAnimationFrame(loop);
+  } else renderAt(0);
+})();
+</script>
+</body>
+</html>
